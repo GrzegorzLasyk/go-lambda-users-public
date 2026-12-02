@@ -1,0 +1,179 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Go Users API - Lambda, API Gateway and PostgreSQL integration
+
+Parameters:
+  ArtifactBucket:
+    Type: String
+    Description: S3 bucket containing Lambda code
+
+  ArtifactKey:
+    Type: String
+    Description: S3 key of the Lambda ZIP archive
+
+Resources:
+
+  # ==========================================
+  # IAM
+  # ==========================================
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+      Policies:
+        - PolicyName: GoUsersApplicationSecretRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadApplicationDatabaseCredentials
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  Fn::ImportValue: go-users-application-secret-arn
+
+  # ==========================================
+  # CloudWatch
+  # ==========================================
+
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/go-get-users
+      RetentionInDays: 7
+
+  # ==========================================
+  # Lambda
+  # ==========================================
+
+  GetUsersFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaLogGroup
+    Properties:
+      FunctionName: go-get-users
+      Description: Returns users from Amazon RDS PostgreSQL
+
+      Runtime: provided.al2023
+      Handler: bootstrap
+      PackageType: Zip
+
+      Architectures:
+        - arm64
+
+      MemorySize: 256
+      Timeout: 20
+
+      Role: !GetAtt LambdaExecutionRole.Arn
+
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue: go-users-lambda-sg
+        SubnetIds:
+          - Fn::ImportValue: go-users-private-subnet-a
+          - Fn::ImportValue: go-users-private-subnet-b
+
+      Environment:
+        Variables:
+          DATABASE_HOST:
+            Fn::ImportValue: go-users-database-endpoint
+
+          DATABASE_PORT:
+            Fn::ImportValue: go-users-database-port
+
+          DATABASE_NAME:
+            Fn::ImportValue: go-users-database-name
+
+          APP_SECRET_ARN:
+            Fn::ImportValue: go-users-application-secret-arn
+
+      Tags:
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # API Gateway - HTTP API
+  # ==========================================
+
+  UsersHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: go-users-api
+      Description: HTTP API for Go users service
+      ProtocolType: HTTP
+
+  UsersApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref UsersHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !Sub
+        - 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LambdaArn}/invocations'
+        - LambdaArn: !GetAtt GetUsersFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  GetUsersRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref UsersHttpApi
+      RouteKey: 'GET /users'
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${UsersApiIntegration}'
+
+  UsersApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref UsersHttpApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  # ==========================================
+  # Lambda Invoke Permission
+  # ==========================================
+
+  ApiGatewayLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GetUsersFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        - '${ApiArn}/*/GET/users'
+        - ApiArn: !GetAtt UsersHttpApi.ExecuteApiArn
+
+Outputs:
+
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value: !Ref GetUsersFunction
+
+  LambdaFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt GetUsersFunction.Arn
+
+  ApiEndpoint:
+    Description: API Gateway endpoint
+    Value: !GetAtt UsersHttpApi.ApiEndpoint
+
+  GetUsersUrl:
+    Description: GET /users endpoint
+    Value: !Sub
+      - '${Endpoint}/users'
+      - Endpoint: !GetAtt UsersHttpApi.ApiEndpoint

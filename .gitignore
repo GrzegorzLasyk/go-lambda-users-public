@@ -1,0 +1,50 @@
+# Build
+/build/
+/bin/
+*.exe
+*.test
+*.out
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Private notes
+README-priv.md
+DOKUMENTACJA_GO_LAMBDA_USERS_PL.md
+TERRAFORM_README_PL.md
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+tfplan
+tfplan.*
+plan.json
+# Keep local inputs (which can contain credentials) out of Git.
+terraform.tfvars
+terraform.tfvars.json
+*.tfvars
+*.tfvars.json
+# Version safe templates, never concrete environments' values.
+!*.tfvars.example
+!*.tfvars.json.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.tfvars
+*.auto.tfvars
+*.auto.tfvars.json

@@ -1,0 +1,258 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Network infrastructure for Go Lambda Users
+
+Resources:
+
+  # ==========================================
+  # VPC
+  # ==========================================
+
+  UsersVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: go-users-vpc
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Private Subnets
+  # ==========================================
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref UsersVpc
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ''
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: go-users-private-a
+        - Key: Project
+          Value: go-lambda-users
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref UsersVpc
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ''
+      CidrBlock: 10.20.2.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: go-users-private-b
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Private Routing
+  # ==========================================
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref UsersVpc
+      Tags:
+        - Key: Name
+          Value: go-users-private-rt
+        - Key: Project
+          Value: go-lambda-users
+
+  PrivateSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ==========================================
+  # Lambda Security Group
+  # ==========================================
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Go Users Lambda
+      VpcId: !Ref UsersVpc
+
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 10.20.0.0/16
+          Description: PostgreSQL traffic inside VPC
+
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to private AWS service endpoints
+
+      Tags:
+        - Key: Name
+          Value: go-users-lambda-sg
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # PostgreSQL Security Group
+  # ==========================================
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Go Users PostgreSQL
+      VpcId: !Ref UsersVpc
+
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+          Description: Allow PostgreSQL from Lambda only
+
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 127.0.0.1/32
+          Description: No external outbound access
+
+      Tags:
+        - Key: Name
+          Value: go-users-database-sg
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # VPC Endpoint Security Group
+  # ==========================================
+
+  VpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS access to private AWS service endpoints
+      VpcId: !Ref UsersVpc
+
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+          Description: HTTPS from Lambda security group
+
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 127.0.0.1/32
+          Description: No new outbound connections
+
+      Tags:
+        - Key: Name
+          Value: go-users-vpc-endpoint-sg
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Secrets Manager Interface VPC Endpoint
+  # ==========================================
+
+  SecretsManagerVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref UsersVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub
+        - com.amazonaws.${Region}.secretsmanager
+        - Region: !Ref AWS::Region
+
+      PrivateDnsEnabled: true
+
+      SubnetIds:
+        - !Ref PrivateSubnetA
+
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+
+      Tags:
+        - Key: Name
+          Value: go-users-secretsmanager-endpoint
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Amazon S3 Gateway VPC Endpoint
+  # ==========================================
+
+  S3GatewayVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref UsersVpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub
+        - com.amazonaws.${Region}.s3
+        - Region: !Ref AWS::Region
+
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+
+# ==========================================
+# Outputs
+# ==========================================
+
+Outputs:
+
+  VpcId:
+    Description: Application VPC ID
+    Value: !Ref UsersVpc
+    Export:
+      Name: go-users-vpc-id
+
+  PrivateSubnetAId:
+    Description: First private subnet ID
+    Value: !Ref PrivateSubnetA
+    Export:
+      Name: go-users-private-subnet-a
+
+  PrivateSubnetBId:
+    Description: Second private subnet ID
+    Value: !Ref PrivateSubnetB
+    Export:
+      Name: go-users-private-subnet-b
+
+  LambdaSecurityGroupId:
+    Description: Lambda security group ID
+    Value: !Ref LambdaSecurityGroup
+    Export:
+      Name: go-users-lambda-sg
+
+  DatabaseSecurityGroupId:
+    Description: PostgreSQL security group ID
+    Value: !Ref DatabaseSecurityGroup
+    Export:
+      Name: go-users-database-sg
+
+  VpcEndpointSecurityGroupId:
+    Description: Security group for interface endpoints
+    Value: !Ref VpcEndpointSecurityGroup
+    Export:
+      Name: go-users-vpc-endpoint-sg
+
+  SecretsManagerVpcEndpointId:
+    Description: Secrets Manager interface endpoint ID
+    Value: !Ref SecretsManagerVpcEndpoint
+
+  S3GatewayVpcEndpointId:
+    Description: Amazon S3 gateway endpoint ID
+    Value: !Ref S3GatewayVpcEndpoint

@@ -1,0 +1,274 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: PostgreSQL RDS and database administration for Go Users
+
+Parameters:
+  DatabaseName:
+    Type: String
+    Default: usersdb
+    MinLength: 1
+    MaxLength: 63
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]*$'
+
+  DatabaseUsername:
+    Type: String
+    Default: appadmin
+    MinLength: 1
+    MaxLength: 63
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]*$'
+
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues:
+      - db.t4g.micro
+      - db.t3.micro
+
+  ArtifactBucket:
+    Type: String
+    Description: Existing S3 deployment bucket
+
+  AdminArtifactKey:
+    Type: String
+    Description: S3 key containing the DB admin Lambda ZIP
+
+  MigrationVersion:
+    Type: String
+    Description: Version identifier of database migration package
+
+Resources:
+
+  # ==========================================
+  # RDS Subnet Group
+  # ==========================================
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Go Users PostgreSQL
+      SubnetIds:
+        - Fn::ImportValue: go-users-private-subnet-a
+        - Fn::ImportValue: go-users-private-subnet-b
+      Tags:
+        - Key: Name
+          Value: go-users-db-subnet-group
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # PostgreSQL RDS
+  # ==========================================
+
+  PostgreSQLDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: go-users-postgres
+
+      Engine: postgres
+      DBInstanceClass: !Ref DatabaseInstanceClass
+
+      DBName: !Ref DatabaseName
+      MasterUsername: !Ref DatabaseUsername
+      ManageMasterUserPassword: true
+
+      AllocatedStorage: 20
+      StorageType: gp2
+      StorageEncrypted: true
+
+      MultiAZ: false
+      PubliclyAccessible: false
+
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: go-users-database-sg
+
+      Port: '5432'
+
+      BackupRetentionPeriod: 1
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+
+      Tags:
+        - Key: Name
+          Value: go-users-postgres
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Application Database Secret
+  # ==========================================
+
+  ApplicationDatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Credentials for the Go Users application
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"users_app"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+        IncludeSpace: false
+      Tags:
+        - Key: Project
+          Value: go-lambda-users
+        - Key: Purpose
+          Value: application-database-credentials
+
+  # ==========================================
+  # CloudWatch Logs
+  # ==========================================
+
+  DatabaseAdminLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/go-users-db-admin
+      RetentionInDays: 7
+
+  # ==========================================
+  # IAM Role
+  # ==========================================
+
+  DatabaseAdminExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+      Policies:
+        - PolicyName: GoUsersDatabaseSecretsRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDatabaseCredentials
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !GetAtt PostgreSQLDatabase.MasterUserSecret.SecretArn
+                  - !Ref ApplicationDatabaseSecret
+
+      Tags:
+        - Key: Project
+          Value: go-lambda-users
+
+  # ==========================================
+  # Database Admin Lambda
+  # ==========================================
+
+  DatabaseAdminFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - DatabaseAdminLogGroup
+    Properties:
+      FunctionName: go-users-db-admin
+      Description: PostgreSQL initialization and migrations
+
+      Runtime: provided.al2023
+      Handler: bootstrap
+      PackageType: Zip
+
+      Architectures:
+        - arm64
+
+      MemorySize: 256
+      Timeout: 120
+
+      Role: !GetAtt DatabaseAdminExecutionRole.Arn
+
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref AdminArtifactKey
+
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue: go-users-lambda-sg
+        SubnetIds:
+          - Fn::ImportValue: go-users-private-subnet-a
+          - Fn::ImportValue: go-users-private-subnet-b
+
+      Tags:
+        - Key: Project
+          Value: go-lambda-users
+        - Key: Purpose
+          Value: database-administration
+
+  # ==========================================
+  # CloudFormation Custom Resource
+  # ==========================================
+
+  DatabaseInitialization:
+    Type: Custom::DatabaseInitialization
+    DependsOn:
+      - PostgreSQLDatabase
+      - ApplicationDatabaseSecret
+      - DatabaseAdminFunction
+    Properties:
+      ServiceToken: !GetAtt DatabaseAdminFunction.Arn
+      ServiceTimeout: 180
+
+      DatabaseHost: !GetAtt PostgreSQLDatabase.Endpoint.Address
+      DatabasePort: !GetAtt PostgreSQLDatabase.Endpoint.Port
+      DatabaseName: !Ref DatabaseName
+
+      MasterSecretARN: !GetAtt PostgreSQLDatabase.MasterUserSecret.SecretArn
+      AppSecretARN: !Ref ApplicationDatabaseSecret
+
+      MigrationVersion: !Ref MigrationVersion
+
+# ==========================================
+# Outputs
+# ==========================================
+
+Outputs:
+
+  DatabaseIdentifier:
+    Description: PostgreSQL database identifier
+    Value: !Ref PostgreSQLDatabase
+
+  DatabaseEndpoint:
+    Description: Private PostgreSQL hostname
+    Value: !GetAtt PostgreSQLDatabase.Endpoint.Address
+    Export:
+      Name: go-users-database-endpoint
+
+  DatabasePort:
+    Description: PostgreSQL port
+    Value: !GetAtt PostgreSQLDatabase.Endpoint.Port
+    Export:
+      Name: go-users-database-port
+
+  DatabaseName:
+    Description: PostgreSQL database name
+    Value: !Ref DatabaseName
+    Export:
+      Name: go-users-database-name
+
+  MasterSecretArn:
+    Description: ARN of RDS-managed master credentials
+    Value: !GetAtt PostgreSQLDatabase.MasterUserSecret.SecretArn
+
+  ApplicationSecretArn:
+    Description: ARN of application database credentials
+    Value: !Ref ApplicationDatabaseSecret
+    Export:
+      Name: go-users-application-secret-arn
+
+  DatabaseAdminFunctionName:
+    Description: Database administration Lambda name
+    Value: !Ref DatabaseAdminFunction
+
+  DatabaseAdminFunctionArn:
+    Description: Database administration Lambda ARN
+    Value: !GetAtt DatabaseAdminFunction.Arn
